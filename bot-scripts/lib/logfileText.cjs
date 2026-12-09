@@ -12,10 +12,9 @@ const { join } = require("node:path");
 const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const {
-	MAX_LOGFILE_SIZE,
 	UnpackError,
-	sizeLimit,
 	unpackLogfile,
+	uploadSizeLimit,
 } = require("./unpackLogfile.cjs");
 
 const markdownLinkRegex = /\[.*\]\((http.*?)\)/;
@@ -139,20 +138,19 @@ async function readLogfileTail(resp) {
 	const dir = mkdtempSync(join(tmpdir(), "zwave-logfile-"));
 	try {
 		const path = join(dir, "logfile");
-		await pipeline(
-			Readable.fromWeb(/** @type {any} */ (resp.body)),
-			sizeLimit(MAX_LOGFILE_SIZE),
-			createWriteStream(path),
-		);
-
 		try {
+			await pipeline(
+				Readable.fromWeb(/** @type {any} */ (resp.body)),
+				uploadSizeLimit(),
+				createWriteStream(path),
+			);
 			const layers = await unpackLogfile(path);
 			if (layers.length > 0) {
 				console.log(`Unpacked the logfile: ${layers.join(" > ")}`);
 			}
 		} catch (e) {
 			if (!(e instanceof UnpackError)) throw e;
-			console.error("Failed to unpack logfile:", e.message);
+			console.error("Failed to read logfile:", e.message);
 			return binarySample(path);
 		}
 

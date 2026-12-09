@@ -118,6 +118,15 @@ describe("classifyLogfile", () => {
 		);
 	});
 
+	it("detects binary data with NUL bytes", () => {
+		const tarHeader = "driver.log" + "\0".repeat(90) + "0000644\0";
+		expect(
+			classifyLogfile(
+				tarHeader + "2025-06-13 13:20:33.397 CNTRLR   Querying\n".repeat(200),
+			),
+		).toBe(CLASSIFICATION.BINARY);
+	});
+
 	it("detects binary garbage decoded with replacement characters", () => {
 		const garbage = Array.from(
 			{ length: 2000 },

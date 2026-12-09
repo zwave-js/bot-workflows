@@ -8,6 +8,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -60,6 +61,17 @@ describe("unpackLogfile", () => {
 		]);
 		rmSync(src, { recursive: true });
 		return readFileSync(archive);
+	}
+
+	/**
+	 * Updates the checksum of the first tar header after editing it
+	 * @param {Buffer} archive
+	 */
+	function setTarChecksum(archive) {
+		archive.fill(0x20, 148, 156);
+		let sum = 0;
+		for (let i = 0; i < 512; i++) sum += archive[i];
+		archive.write(`${sum.toString(8).padStart(6, "0")}\0 `, 148, "latin1");
 	}
 
 	/**
@@ -207,6 +219,7 @@ describe("unpackLogfile", () => {
 	it("rejects tar entries with a negative size", async () => {
 		const archive = tar({ "driver.log": logContent });
 		archive.write("-000001\0", 124, "latin1");
+		setTarChecksum(archive);
 		writeFileSync(path, archive);
 		await expect(unpackLogfile(path)).rejects.toBeInstanceOf(UnpackError);
 	});
@@ -217,6 +230,68 @@ describe("unpackLogfile", () => {
 			zipSync({ "a\n::error::b.log": encoder.encode(logContent) }),
 		);
 		expect(await unpackLogfile(path)).toEqual(["zip: a?::error::b.log"]);
+	});
+
+	it("unpacks ZIP64 archives", async () => {
+		const src = join(dir, "driver.log");
+		writeFileSync(src, logContent);
+		// -fz sets the ZIP64 markers even for small archives
+		execFileSync("zip", ["-q", "-j", "-fz", path + ".zip", src]);
+		writeFileSync(path, readFileSync(path + ".zip"));
+		rmSync(path + ".zip");
+		rmSync(src);
+		expect(await unpackLogfile(path)).toEqual(["zip: driver.log"]);
+		expect(readFileSync(path, "utf8")).toBe(logContent);
+	});
+
+	it("skips symlinks in zips", async () => {
+		const src = join(dir, "src");
+		mkdirSync(src);
+		writeFileSync(join(src, "zwavejs_2025.log"), logContent);
+		symlinkSync("zwavejs_2025.log", join(src, "zwavejs_current.log"));
+		execFileSync(
+			"zip",
+			["-q", "-y", path + ".zip", "zwavejs_2025.log", "zwavejs_current.log"],
+			{ cwd: src },
+		);
+		writeFileSync(path, readFileSync(path + ".zip"));
+		rmSync(path + ".zip");
+		rmSync(src, { recursive: true });
+		expect(await unpackLogfile(path)).toEqual(["zip: zwavejs_2025.log"]);
+		expect(readFileSync(path, "utf8")).toBe(logContent);
+	});
+
+	it("finds the end of central directory before a comment", async () => {
+		const zip = zipSync({ "driver.log": encoder.encode(logContent) });
+		const comment = Buffer.from("PK\x05\x06", "latin1");
+		const data = Buffer.concat([zip, comment]);
+		data.writeUInt16LE(comment.length, zip.length - 2);
+		writeFileSync(path, data);
+		expect(await unpackLogfile(path)).toEqual(["zip: driver.log"]);
+	});
+
+	it("rejects zip entries with a wrong checksum", async () => {
+		const zip = Buffer.from(
+			zipSync({ "driver.log": [encoder.encode(logContent), { level: 0 }] }),
+		);
+		zip[zip.indexOf(logContent)] ^= 1;
+		writeFileSync(path, zip);
+		await expect(unpackLogfile(path)).rejects.toThrow("checksum mismatch");
+	});
+
+	it("rejects tar headers with a wrong checksum", async () => {
+		const archive = tar({ "driver.log": logContent });
+		archive[0] ^= 1;
+		writeFileSync(path, archive);
+		await expect(unpackLogfile(path)).rejects.toThrow("corrupted");
+	});
+
+	it("rejects tar archives with too many entries", async () => {
+		const header = tar({ "a.log": "" }).subarray(0, 512);
+		const archive = Buffer.alloc(512 * 65537);
+		for (let i = 0; i < 65536; i++) header.copy(archive, i * 512);
+		writeFileSync(path, archive);
+		await expect(unpackLogfile(path)).rejects.toThrow("too many entries");
 	});
 
 	it("rejects empty archives", async () => {
@@ -272,6 +347,15 @@ describe("pickLogfileEntry", () => {
 				"logs/zwavejs_current.log": 10,
 			}),
 		).toBe("logs/zwavejs_current.log");
+	});
+
+	it("prefers a compressed active log over rotated ones", () => {
+		expect(
+			pick({
+				"zwavejs_2025-08-26.log.gz": 1000,
+				"zwavejs_current.log.gz": 10,
+			}),
+		).toBe("zwavejs_current.log.gz");
 	});
 
 	it("counts compressed and numbered logs as logfiles", () => {

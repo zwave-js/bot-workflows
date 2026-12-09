@@ -16,7 +16,7 @@ const {
 const { basename, dirname, join } = require("node:path");
 const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
-const { createGunzip, createInflateRaw } = require("node:zlib");
+const { crc32, createGunzip, createInflateRaw } = require("node:zlib");
 
 // Plaintext logfiles may be up to 2 GB, but compressing one that large is a
 // sign that something other than a driver log was uploaded
@@ -24,6 +24,7 @@ const MAX_ARCHIVE_SIZE = 250 * 1024 * 1024;
 const MAX_LOGFILE_SIZE = 2 * 1024 * 1024 * 1024;
 const MAX_LAYERS = 5;
 const MAX_TAR_NAME_HEADER_SIZE = 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES = 65535;
 
 /**
  * The upload cannot be unpacked into a logfile: it is corrupted, encrypted,
@@ -100,6 +101,33 @@ function sizeLimit(max) {
 						`The logfile is larger than ${
 							max / 1024 / 1024
 						} MB after unpacking`,
+					),
+				);
+			} else {
+				callback(null, chunk);
+			}
+		},
+	});
+}
+
+/**
+ * Fails a download once it exceeds the size limit for its format, which
+ * the first chunk's magic bytes identify
+ */
+function uploadSizeLimit() {
+	let size = 0;
+	let max = MAX_LOGFILE_SIZE;
+	return new Transform({
+		transform(chunk, _encoding, callback) {
+			if (size === 0) {
+				const kind = archiveKind(chunk);
+				if (kind && kind !== "tar") max = MAX_ARCHIVE_SIZE;
+			}
+			size += chunk.length;
+			if (size > max) {
+				callback(
+					new UnpackError(
+						`The upload is larger than ${max / 1024 / 1024} MB`,
 					),
 				);
 			} else {
@@ -193,10 +221,13 @@ async function decompressWithTool(tool, path, dest) {
 const ZIP_LOCAL_HEADER = 0x04034b50;
 const ZIP_CENTRAL_HEADER = 0x02014b50;
 const ZIP_END_OF_CENTRAL_DIRECTORY = Buffer.from([0x50, 0x4b, 0x05, 0x06]);
+const ZIP64_END_OF_CENTRAL_DIRECTORY = 0x06064b50;
+const ZIP64_LOCATOR = 0x07064b50;
 const ZIP64_MARKER = 0xffffffff;
 
 /**
  * @typedef {ArchiveEntry & {
+ * 	crc32: number;
  * 	compressedSize: number;
  * 	method: number;
  * 	flags: number;
@@ -223,7 +254,11 @@ function applyZip64Extra(extra, entry) {
 				"localHeaderOffset",
 			])) {
 				if (entry[key] !== ZIP64_MARKER) continue;
-				if (field + 8 > pos + 4 + length) break;
+				if (field + 8 > pos + 4 + length || field + 8 > extra.length) {
+					throw new UnpackError(
+						"The zip archive is incomplete or corrupted",
+					);
+				}
 				entry[key] = Number(extra.readBigUInt64LE(field));
 				field += 8;
 			}
@@ -247,16 +282,46 @@ function listZipEntries(fd, fileSize) {
 	const tailSize = Math.min(fileSize, 22 + 0xffff);
 	const tail = Buffer.alloc(tailSize);
 	readSync(fd, tail, 0, tailSize, fileSize - tailSize);
-	const eocd = tail.lastIndexOf(ZIP_END_OF_CENTRAL_DIRECTORY);
-	if (eocd < 0 || eocd + 22 > tailSize) throw corrupted();
+	// The comment may contain the signature too, so the record must end
+	// exactly where its comment ends
+	let eocd = tail.lastIndexOf(ZIP_END_OF_CENTRAL_DIRECTORY);
+	while (
+		eocd >= 0
+		&& (eocd + 22 > tailSize
+			|| eocd + 22 + tail.readUInt16LE(eocd + 20) !== tailSize)
+	) {
+		eocd = eocd > 0
+			? tail.lastIndexOf(ZIP_END_OF_CENTRAL_DIRECTORY, eocd - 1)
+			: -1;
+	}
+	if (eocd < 0) throw corrupted();
 
-	const count = tail.readUInt16LE(eocd + 10);
-	const directorySize = tail.readUInt32LE(eocd + 12);
-	const directoryOffset = tail.readUInt32LE(eocd + 16);
-	if (count === 0xffff || directoryOffset === ZIP64_MARKER) {
-		throw new UnpackError(
-			"ZIP64 archives with that many entries are not supported",
-		);
+	let count = tail.readUInt16LE(eocd + 10);
+	let directorySize = tail.readUInt32LE(eocd + 12);
+	let directoryOffset = tail.readUInt32LE(eocd + 16);
+	if (
+		count === 0xffff
+		|| directorySize === ZIP64_MARKER
+		|| directoryOffset === ZIP64_MARKER
+	) {
+		// ZIP64 archives store the real values in a separate record, which the
+		// locator right before the end of central directory record points to
+		if (eocd < 20 || tail.readUInt32LE(eocd - 20) !== ZIP64_LOCATOR) {
+			throw corrupted();
+		}
+		const recordOffset = Number(tail.readBigUInt64LE(eocd - 20 + 8));
+		if (recordOffset + 56 > fileSize) throw corrupted();
+		const record = Buffer.alloc(56);
+		readSync(fd, record, 0, 56, recordOffset);
+		if (record.readUInt32LE(0) !== ZIP64_END_OF_CENTRAL_DIRECTORY) {
+			throw corrupted();
+		}
+		count = Number(record.readBigUInt64LE(32));
+		directorySize = Number(record.readBigUInt64LE(40));
+		directoryOffset = Number(record.readBigUInt64LE(48));
+	}
+	if (count > MAX_ARCHIVE_ENTRIES) {
+		throw new UnpackError("The zip archive contains too many entries");
 	}
 	if (directoryOffset + directorySize > fileSize) throw corrupted();
 
@@ -282,6 +347,7 @@ function listZipEntries(fd, fileSize) {
 			name: directory.toString("utf8", pos + 46, nameEnd),
 			flags: directory.readUInt16LE(pos + 8),
 			method: directory.readUInt16LE(pos + 10),
+			crc32: directory.readUInt32LE(pos + 16),
 			compressedSize: directory.readUInt32LE(pos + 20),
 			size: directory.readUInt32LE(pos + 24),
 			localHeaderOffset: directory.readUInt32LE(pos + 42),
@@ -290,10 +356,43 @@ function listZipEntries(fd, fileSize) {
 			directory.subarray(nameEnd, nameEnd + extraLength),
 			entry,
 		);
-		if (!entry.name.endsWith("/")) entries.push(entry);
+		// Unix zips store the file mode in the upper half of the external
+		// attributes. Symlinks hold their target path as data.
+		const isUnix = directory[pos + 5] === 3;
+		const mode = directory.readUInt32LE(pos + 38) >>> 16;
+		const isSymlink = isUnix && (mode & 0o170000) === 0o120000;
+		if (!entry.name.endsWith("/") && !isSymlink) entries.push(entry);
 		pos = nameEnd + extraLength + commentLength;
 	}
 	return entries;
+}
+
+/**
+ * Fails the stream when its data does not match the checksum and size of
+ * the zip entry
+ * @param {ZipEntry} entry
+ */
+function verifyZipEntry(entry) {
+	let checksum = 0;
+	let size = 0;
+	return new Transform({
+		transform(chunk, _encoding, callback) {
+			checksum = crc32(chunk, checksum);
+			size += chunk.length;
+			callback(null, chunk);
+		},
+		flush(callback) {
+			if (checksum !== entry.crc32 || size !== entry.size) {
+				callback(
+					new UnpackError(
+						"The zip archive is corrupted: checksum mismatch",
+					),
+				);
+			} else {
+				callback();
+			}
+		},
+	});
 }
 
 /**
@@ -325,9 +424,14 @@ async function extractZipEntry(path, fd, entry, dest) {
 		+ localHeader.readUInt16LE(28);
 	const data = readRange(path, dataStart, entry.compressedSize);
 	if (entry.method === 8) {
-		await writeUnpacked(dest, data, createInflateRaw());
+		await writeUnpacked(
+			dest,
+			data,
+			createInflateRaw(),
+			verifyZipEntry(entry),
+		);
 	} else {
-		await writeUnpacked(dest, data);
+		await writeUnpacked(dest, data, verifyZipEntry(entry));
 	}
 }
 
@@ -354,6 +458,23 @@ function tarNumber(field) {
 		throw new UnpackError("The tar archive is corrupted");
 	}
 	return value;
+}
+
+/**
+ * @param {Buffer} header
+ */
+function hasValidTarChecksum(header) {
+	// The checksum treats its own field as spaces. Some old tar versions sum
+	// signed bytes.
+	let unsigned = 8 * 0x20;
+	let signed = 8 * 0x20;
+	for (let i = 0; i < 512; i++) {
+		if (i >= 148 && i < 156) continue;
+		unsigned += header[i];
+		signed += header[i] << 24 >> 24;
+	}
+	const expected = tarNumber(header.subarray(148, 156));
+	return expected === unsigned || expected === signed;
 }
 
 const PAX_PATH = /(?:^|\n)\d+ path=([^\n]*)\n/;
@@ -384,9 +505,16 @@ function listTarEntries(fd, fileSize) {
 	/** @type {string | undefined} */
 	let longName;
 	let offset = 0;
+	let headers = 0;
 	while (offset + 512 <= fileSize) {
 		readSync(fd, header, 0, 512, offset);
 		if (header.every((byte) => byte === 0)) break;
+		if (++headers > MAX_ARCHIVE_ENTRIES) {
+			throw new UnpackError("The tar archive contains too many entries");
+		}
+		if (!hasValidTarChecksum(header)) {
+			throw new UnpackError("The tar archive is corrupted");
+		}
 
 		const type = String.fromCharCode(header[156]);
 		const size = tarNumber(header.subarray(124, 136));
@@ -475,7 +603,7 @@ function pickLogfileEntry(entries) {
 	);
 	if (driverLogs.length > 0) candidates = driverLogs;
 	const current = candidates.find((e) =>
-		/zwavejs_current\.log$/i.test(e.name),
+		/zwavejs_current\.log(\.(gz|bz2|xz|zst))?$/i.test(e.name),
 	);
 	if (current) return current;
 
@@ -588,9 +716,8 @@ async function unpackLogfile(path) {
 }
 
 module.exports = {
-	MAX_LOGFILE_SIZE,
 	UnpackError,
 	pickLogfileEntry,
-	sizeLimit,
 	unpackLogfile,
+	uploadSizeLimit,
 };
