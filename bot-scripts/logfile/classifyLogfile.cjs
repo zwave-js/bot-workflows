@@ -49,7 +49,13 @@ const HA_LINE =
  */
 function looksBinary(content) {
 	const sample = content.slice(0, 8192);
-	if (sample.startsWith("PK\x03\x04") || sample.startsWith("\x1f\x8b")) {
+	// Text logs never contain NUL bytes. Archive headers like tar, 7z and rar
+	// always do.
+	if (
+		sample.startsWith("PK\x03\x04")
+		|| sample.startsWith("\x1f\x8b")
+		|| sample.includes("\0")
+	) {
 		return true;
 	}
 	let suspicious = 0;

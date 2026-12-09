@@ -1,12 +1,27 @@
+const {
+	closeSync,
+	createReadStream,
+	createWriteStream,
+	mkdtempSync,
+	openSync,
+	readSync,
+	rmSync,
+} = require("node:fs");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
+const {
+	UnpackError,
+	unpackLogfile,
+	uploadSizeLimit,
+} = require("./unpackLogfile.cjs");
+
 const markdownLinkRegex = /\[.*\]\((http.*?)\)/;
 const codeBlockRegex = /`{3,4}(.*?)`{3,4}/s;
 
-// Plaintext logfiles may be up to 2 GB, but zipping one that large is a sign
-// that something other than a driver log was uploaded
-const MAX_ARCHIVE_SIZE = 250 * 1024 * 1024;
 // The classifier only looks at line patterns, so the tail is enough
 const LOGFILE_TAIL_LINES = 250;
-const INFLATE_CHUNK_SIZE = 1024 * 1024;
 
 /**
  * Extract logfile section from discussion body
@@ -63,53 +78,6 @@ function logfileReference(body, sectionHeader) {
 }
 
 /**
- * Detects zipped or gzipped logfile uploads by their magic bytes
- * @param {Uint8Array} data
- * @returns {"zip" | "gzip" | undefined}
- */
-function compressedUploadKind(data) {
-	if (
-		data[0] === 0x50
-		&& data[1] === 0x4b
-		&& data[2] === 0x03
-		&& data[3] === 0x04
-	) {
-		return "zip";
-	}
-	if (data[0] === 0x1f && data[1] === 0x8b) return "gzip";
-}
-
-/**
- * @param {string} name
- */
-function isLogfileEntry(name) {
-	return /\.(log|txt)$/i.test(name)
-		// macOS zips contain resource-fork copies of each file
-		&& !name.startsWith("__MACOSX/")
-		&& !name.split("/").pop()?.startsWith("._");
-}
-
-/**
- * Picks the logfile to analyze from the entry names of a zipped upload.
- * @param {string[]} names
- * @returns {string | undefined} - undefined when no single candidate can be identified
- */
-function pickLogfileFromArchive(names) {
-	let candidates = names.filter(isLogfileEntry);
-	if (candidates.length > 1) {
-		// Prefer the driver log when other logs are bundled along,
-		// and the active logfile over rotated ones
-		const zjsLogs = candidates.filter((name) => /zwavejs_/.test(name));
-		if (zjsLogs.length > 0) candidates = zjsLogs;
-		const current = candidates.find((name) =>
-			name.endsWith("zwavejs_current.log")
-		);
-		if (current) candidates = [current];
-	}
-	return candidates.length === 1 ? candidates[0] : undefined;
-}
-
-/**
  * Collects the trailing lines of a text stream, holding on to no more than
  * those lines
  * @param {number} maxLines
@@ -142,121 +110,56 @@ function createTailCollector(maxLines) {
 }
 
 /**
- * Decodes the head of an upload that could not be decompressed, so the
+ * Decodes the head of an upload that could not be unpacked, so the
  * classifier sees the magic bytes and reports a binary file
- * @param {Uint8Array} data
+ * @param {string} path
  */
-function binarySample(data) {
-	return new TextDecoder().decode(data.subarray(0, 8192));
-}
-
-/**
- * @param {Uint8Array} data - The buffered zip archive
- * @param {ReturnType<typeof createTailCollector>} tail
- */
-function readZippedLogfileTail(data, tail) {
-	const { Unzip, UnzipInflate, unzipSync } = require("fflate");
+function binarySample(path) {
+	const data = new Uint8Array(8192);
+	const fd = openSync(path, "r");
 	try {
-		/** @type {string[]} */
-		const names = [];
-		// Returning false from the filter collects the entry names without
-		// inflating anything
-		unzipSync(data, {
-			filter: (file) => {
-				names.push(file.name);
-				return false;
-			},
-		});
-		const name = pickLogfileFromArchive(names);
-		if (name) {
-			// Inflate only the picked entry, and only far enough to keep its
-			// tail - the decompressed log can exceed the maximum string length
-			const unzip = new Unzip((file) => {
-				if (file.name !== name) return;
-				file.ondata = (err, chunk) => {
-					if (err) throw err;
-					tail.push(chunk);
-				};
-				file.start();
-			});
-			unzip.register(UnzipInflate);
-			// Inflate emits one chunk per push, so feed the archive in slices
-			// rather than in one call
-			for (let i = 0; i < data.length; i += INFLATE_CHUNK_SIZE) {
-				const end = i + INFLATE_CHUNK_SIZE;
-				unzip.push(data.subarray(i, end), end >= data.length);
-			}
-			return tail.end();
-		}
-	} catch (e) {
-		// Corrupted or password-protected archives get binary-file feedback
-		console.error("Failed to decompress logfile:", e);
+		const length = readSync(fd, data);
+		return new TextDecoder().decode(data.subarray(0, length));
+	} finally {
+		closeSync(fd);
 	}
-	return binarySample(data);
 }
 
 /**
- * Reads the trailing lines of a logfile response, decompressing zipped or
- * gzipped uploads on the fly. Uploads are allowed to be gigabytes large, so
- * only the tail - and, for zips, the compressed bytes - is held in memory.
+ * Reads the trailing lines of a logfile response, unpacking archives and
+ * compressed uploads first. Uploads are allowed to be gigabytes large, so
+ * they are buffered on disk and only the tail is held in memory.
  * @param {Response} resp
  * @returns {Promise<string>}
  */
 async function readLogfileTail(resp) {
 	if (!resp.body) return "";
 
-	const tail = createTailCollector(LOGFILE_TAIL_LINES);
-	/** @type {"zip" | "gzip" | undefined} */
-	let kind;
-	/** @type {import("fflate").Gunzip | undefined} */
-	let gunzip;
-	/** @type {Uint8Array[]} */
-	const zipChunks = [];
-	let zipSize = 0;
-	let oversized = false;
-	let first = true;
-
-	for await (const chunk of resp.body) {
-		if (first) {
-			first = false;
-			// Lazy import, so bot scripts that never see compressed uploads
-			// work without node_modules. Workflows that extract logfiles must
-			// install dependencies - a missing module should fail the run, not
-			// degrade into "binary file" feedback.
-			kind = compressedUploadKind(chunk);
-			if (kind === "gzip") {
-				const { Gunzip } = require("fflate");
-				gunzip = new Gunzip((data) => tail.push(data));
+	const dir = mkdtempSync(join(tmpdir(), "zwave-logfile-"));
+	try {
+		const path = join(dir, "logfile");
+		try {
+			await pipeline(
+				Readable.fromWeb(/** @type {any} */ (resp.body)),
+				uploadSizeLimit(),
+				createWriteStream(path),
+			);
+			const layers = await unpackLogfile(path);
+			if (layers.length > 0) {
+				console.log(`Unpacked the logfile: ${layers.join(" > ")}`);
 			}
+		} catch (e) {
+			if (!(e instanceof UnpackError)) throw e;
+			console.error("Failed to read logfile:", e.message);
+			return binarySample(path);
 		}
 
-		if (kind === "zip") {
-			// A zip can only be read once its central directory has arrived
-			zipSize += chunk.length;
-			if (zipSize > MAX_ARCHIVE_SIZE) {
-				oversized = true;
-				break;
-			}
-			zipChunks.push(chunk);
-		} else if (gunzip) {
-			gunzip.push(chunk);
-		} else {
-			tail.push(chunk);
-		}
+		const tail = createTailCollector(LOGFILE_TAIL_LINES);
+		for await (const chunk of createReadStream(path)) tail.push(chunk);
+		return tail.end();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
 	}
-
-	if (kind === "zip") {
-		const data = new Uint8Array(zipSize);
-		let offset = 0;
-		for (const chunk of zipChunks) {
-			data.set(chunk, offset);
-			offset += chunk.length;
-		}
-		if (oversized) return binarySample(data);
-		return readZippedLogfileTail(data, tail);
-	}
-	if (gunzip) gunzip.push(new Uint8Array(0), true);
-	return tail.end();
 }
 
 /**
@@ -299,8 +202,5 @@ module.exports = {
 	extractLogfileSection,
 	extractLogfileUrl,
 	extractLogfileContent,
-	compressedUploadKind,
-	pickLogfileFromArchive,
 	readLogfileTail,
-	MAX_ARCHIVE_SIZE,
 };

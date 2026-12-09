@@ -62,7 +62,7 @@ As a reminder, here's how to create the correct logfile:
 		case "BINARY":
 			return `👋 Hey @${user}!
 
-It looks like the file you attached is not a text file. Please attach the logfile as a plain text file with a \`.log\` or \`.txt\` extension, or a zip archive containing exactly one such file.
+It looks like the file you attached is not a text file, or an archive I could unpack. Please attach the logfile as a plain text file with a \`.log\` or \`.txt\` extension. Large logfiles can be compressed as \`.zip\`, \`.gz\`, \`.tar.gz\`, \`.tar.xz\` or \`.tar.zst\`. Password-protected archives can't be read.
 `;
 
 		default:
