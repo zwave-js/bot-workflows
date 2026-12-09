@@ -23,6 +23,7 @@ const { createGunzip, createInflateRaw } = require("node:zlib");
 const MAX_ARCHIVE_SIZE = 250 * 1024 * 1024;
 const MAX_LOGFILE_SIZE = 2 * 1024 * 1024 * 1024;
 const MAX_LAYERS = 5;
+const MAX_TAR_NAME_HEADER_SIZE = 1024 * 1024;
 
 /**
  * The upload cannot be unpacked into a logfile: it is corrupted, encrypted,
@@ -349,7 +350,7 @@ function tarNumber(field) {
 		return value;
 	}
 	const value = parseInt(tarString(field).trim() || "0", 8);
-	if (Number.isNaN(value)) {
+	if (!(value >= 0)) {
 		throw new UnpackError("The tar archive is corrupted");
 	}
 	return value;
@@ -395,6 +396,12 @@ function listTarEntries(fd, fileSize) {
 		}
 
 		// GNU long name and PAX extended headers carry the next entry's name
+		if (
+			(type === "L" || type === "x")
+			&& size > MAX_TAR_NAME_HEADER_SIZE
+		) {
+			throw new UnpackError("The tar archive is corrupted");
+		}
 		if (type === "L") {
 			longName = tarString(readTarData(fd, dataOffset, size));
 		} else if (type === "x") {
@@ -420,6 +427,15 @@ function listTarEntries(fd, fileSize) {
 		offset = dataOffset + Math.ceil(size / 512) * 512;
 	}
 	return entries;
+}
+
+/**
+ * Replaces control characters in an archive member name, so a name cannot
+ * start a new line in the workflow log
+ * @param {string} name
+ */
+function printableName(name) {
+	return name.replace(/[\p{Cc}\u2028\u2029]/gu, "?");
 }
 
 /**
@@ -498,11 +514,13 @@ async function unpackLayer(kind, path, dest) {
 				? listZipEntries(fd, fileSize)
 				: listTarEntries(fd, fileSize);
 		const entry = pickLogfileEntry(entries);
-		if (!entry)
+		if (!entry) {
 			throw new UnpackError(`The ${kind} archive contains no files`);
+		}
+		const name = printableName(entry.name);
 		if (entry.size > MAX_LOGFILE_SIZE) {
 			throw new UnpackError(
-				`${entry.name} in the ${kind} archive is larger than ${
+				`${name} in the ${kind} archive is larger than ${
 					MAX_LOGFILE_SIZE / 1024 / 1024
 				} MB`,
 			);
@@ -518,7 +536,7 @@ async function unpackLayer(kind, path, dest) {
 			const { offset, size } = /** @type {TarEntry} */ (entry);
 			await writeUnpacked(dest, readRange(path, offset, size));
 		}
-		return `${kind}: ${entry.name}`;
+		return `${kind}: ${name}`;
 	} finally {
 		closeSync(fd);
 	}

@@ -204,6 +204,21 @@ describe("unpackLogfile", () => {
 		await expect(unpackLogfile(path)).rejects.toBeInstanceOf(UnpackError);
 	});
 
+	it("rejects tar entries with a negative size", async () => {
+		const archive = tar({ "driver.log": logContent });
+		archive.write("-000001\0", 124, "latin1");
+		writeFileSync(path, archive);
+		await expect(unpackLogfile(path)).rejects.toBeInstanceOf(UnpackError);
+	});
+
+	it("removes line breaks from member names in the description", async () => {
+		writeFileSync(
+			path,
+			zipSync({ "a\n::error::b.log": encoder.encode(logContent) }),
+		);
+		expect(await unpackLogfile(path)).toEqual(["zip: a?::error::b.log"]);
+	});
+
 	it("rejects empty archives", async () => {
 		writeFileSync(path, zipSync({}));
 		await expect(unpackLogfile(path)).rejects.toThrow("contains no files");
