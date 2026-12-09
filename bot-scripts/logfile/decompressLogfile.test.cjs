@@ -64,14 +64,8 @@ describe("decompressLogfile", () => {
 		expect(readFileSync(path, "utf8")).toBe(logContent);
 	});
 
-	it("fails when no single logfile can be identified", async () => {
-		writeFileSync(
-			path,
-			zipSync({
-				"one.log": encoder.encode(logContent),
-				"two.log": encoder.encode(logContent),
-			}),
-		);
-		await expect(decompressLogfile()).rejects.toThrow("single logfile");
+	it("fails on archives it cannot unpack", async () => {
+		writeFileSync(path, zipSync({}));
+		await expect(decompressLogfile()).rejects.toThrow("contains no files");
 	});
 });

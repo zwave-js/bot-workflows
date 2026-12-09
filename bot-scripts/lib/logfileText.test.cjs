@@ -21,12 +21,12 @@ describe("readLogfileTail", () => {
 		expect(await tailOf(zipped)).toBe(logContent);
 	});
 
-	it("reports zips with multiple ambiguous logfiles as binary", async () => {
+	it("picks the largest of several logfiles in a zip", async () => {
 		const zipped = zipSync({
-			"one.log": encoder.encode(logContent),
-			"two.log": encoder.encode(logContent),
+			"zwavejs-driver-all.log": encoder.encode(logContent),
+			"zwavejs-driver-node009.log": encoder.encode("excerpt"),
 		});
-		expect(await tailOf(zipped)).toMatch(/^PK\x03\x04/);
+		expect(await tailOf(zipped)).toBe(logContent);
 	});
 
 	it("ignores macOS resource-fork entries", async () => {
@@ -53,9 +53,9 @@ describe("readLogfileTail", () => {
 		expect(await tailOf(zipped)).toBe(logContent);
 	});
 
-	it("reports zips without logfiles as binary", async () => {
+	it("reads the only file of a zip without logfiles", async () => {
 		const zipped = zipSync({ "firmware.bin": encoder.encode("nope") });
-		expect(await tailOf(zipped)).toMatch(/^PK\x03\x04/);
+		expect(await tailOf(zipped)).toBe("nope");
 	});
 
 	it("decompresses gzipped logfiles", async () => {
